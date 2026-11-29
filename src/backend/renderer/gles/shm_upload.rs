@@ -15,10 +15,15 @@
 //! Two buffers take turns, each with the fence of the upload that last read
 //! it, so a copy rarely waits for the GPU to be done with the previous one.
 //!
-//! They grow for a larger upload as it comes, up to a limit
-//! (`GlesRenderer::reserve_shm_uploads`, else `DEFAULT_LIMIT`), and are kept:
-//! an upload over it goes straight from client memory, in strips, so a
-//! client's huge buffer doesn't leave buffers of its size behind for good.
+//! A buffer too small for an upload is made anew, twice what it held (at
+//! least the upload), and kept. Making one costs on the spot what reserving
+//! it ahead would have: an upload that grew its buffer took 11 to 13 ms
+//! against 5 to 6 for a 4096x2304 buffer on that APU. Grown to each upload's
+//! own size, every step of a window made larger paid that; doubled, a buffer
+//! grows a few times at most. They grow up to a limit
+//! (`GlesRenderer::reserve_shm_uploads`, else `DEFAULT_LIMIT`): an upload
+//! over it goes straight from client memory, in strips, so a client's huge
+//! buffer doesn't leave buffers of its size behind for good.
 
 use std::time::{Duration, Instant};
 
@@ -53,6 +58,8 @@ pub(super) struct ShmUploads {
     next: usize,
     /// The most a buffer grows to (`DEFAULT_LIMIT` if `None`).
     limit: Option<usize>,
+    /// Times a buffer was made, or made again at another size.
+    made: u64,
     /// Whether a first upload went through them (`GlesRenderer::reserve_shm_uploads`).
     pub(super) warmed: bool,
     /// Whether an upload through them failed and was told.
@@ -60,37 +67,52 @@ pub(super) struct ShmUploads {
 }
 
 impl ShmUploads {
-    /// Whether an upload of `bytes` goes through the buffers.
-    pub(super) fn takes(&self, bytes: usize) -> bool {
-        bytes >= MIN_BYTES && bytes <= self.limit.unwrap_or(DEFAULT_LIMIT)
+    /// The most a buffer grows to.
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(DEFAULT_LIMIT)
     }
 
-    /// Make both buffers hold at least `bytes`, their pages touched once:
-    /// the one-time cost a first upload of that size would otherwise pay.
-    /// They grow up to `limit` (at least `bytes`) from then on, and one
-    /// larger now is made `bytes` again.
+    /// Whether an upload of `bytes` goes through the buffers.
+    pub(super) fn takes(&self, bytes: usize) -> bool {
+        bytes >= MIN_BYTES && bytes <= self.limit()
+    }
+
+    /// Make both buffers hold at least `bytes` (`MIN_BYTES`, if that's
+    /// more), their pages touched once: the one-time cost a first upload of
+    /// that size would otherwise pay. They grow up to `limit` (at least
+    /// `bytes`) from then on, and one larger now is made `bytes` again. A
+    /// buffer that holds that much already, and no more than the limit, is
+    /// left as it is, with no wait for the GPU: reserving again what's
+    /// there costs nothing.
     ///
     /// # Safety
     ///
     /// The renderer's context is current.
     pub(super) unsafe fn reserve(&mut self, gl: &Gles2, bytes: usize, limit: usize) -> bool {
+        let bytes = bytes.max(MIN_BYTES);
         let limit = limit.max(bytes);
         self.limit = Some(limit);
-        for slot in self.slots.iter_mut().flatten() {
-            if slot.capacity > limit {
-                // Made anew by `slot`, once the GPU is done with it.
-                slot.capacity = 0;
+        let mut reserved = true;
+        for index in 0..self.slots.len() {
+            match &mut self.slots[index] {
+                Some(slot) if (bytes..=limit).contains(&slot.capacity) => continue,
+                // Short of `bytes` or past the limit: made anew by `slot`,
+                // once the GPU is done with it.
+                Some(slot) => slot.capacity = 0,
+                None => {}
             }
+            reserved &= unsafe { self.slot(gl, index, bytes, bytes) }.is_some();
         }
-        let reserved = (0..self.slots.len()).all(|index| unsafe { self.slot(gl, index, bytes).is_some() });
         unsafe { gl.BindBuffer(ffi::PIXEL_UNPACK_BUFFER, 0) };
         reserved
     }
 
     /// The buffer at `index`, done with by the GPU and holding at least
-    /// `bytes`, bound to `PIXEL_UNPACK_BUFFER`; `None` if it can't be made.
-    unsafe fn slot(&mut self, gl: &Gles2, index: usize, bytes: usize) -> Option<&mut Slot> {
-        let size = isize::try_from(bytes).ok()?;
+    /// `bytes`, bound to `PIXEL_UNPACK_BUFFER`. One that holds less is made
+    /// anew to hold `capacity` (at least `bytes`), its pages touched; `None`
+    /// if it can't be made.
+    unsafe fn slot(&mut self, gl: &Gles2, index: usize, bytes: usize, capacity: usize) -> Option<&mut Slot> {
+        let size = isize::try_from(capacity).ok()?;
         let slot = self.slots[index].get_or_insert_with(|| {
             let mut pbo = 0;
             unsafe { gl.GenBuffers(1, &mut pbo) };
@@ -118,10 +140,13 @@ impl ShmUploads {
                     gl.BindBuffer(ffi::PIXEL_UNPACK_BUFFER, 0);
                     return None;
                 }
-                // Touched once now, so an upload's copy finds its pages.
-                std::ptr::write_bytes(map as *mut u8, 0, bytes);
+                // Touched once now, so an upload's copy finds its pages: a
+                // copy into pages never touched took up to three times as
+                // long as touching them here first.
+                std::ptr::write_bytes(map as *mut u8, 0, capacity);
                 gl.UnmapBuffer(ffi::PIXEL_UNPACK_BUFFER);
-                slot.capacity = bytes;
+                slot.capacity = capacity;
+                self.made += 1;
             }
         }
         Some(slot)
@@ -156,13 +181,15 @@ impl ShmUploads {
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
         let started = Instant::now();
-        let waited = self.slots[index]
+        let (waited, held) = self.slots[index]
             .as_ref()
-            .is_some_and(|slot| slot.fence.is_some());
-        let grown = self.slots[index]
-            .as_ref()
-            .is_none_or(|slot| slot.capacity < bytes);
-        let Some(slot) = (unsafe { self.slot(gl, index, bytes) }) else {
+            .map_or((false, 0), |slot| (slot.fence.is_some(), slot.capacity));
+        let grown = held < bytes;
+        // Twice what it held, if it must grow (at least this upload, at
+        // most the limit): uploads that get larger one after the other, a
+        // window being resized, grow it a few times, not each time.
+        let capacity = bytes.max(held.saturating_mul(2).min(self.limit()));
+        let Some(slot) = (unsafe { self.slot(gl, index, bytes, capacity) }) else {
             return false;
         };
         let ready = started.elapsed();
@@ -246,14 +273,9 @@ impl ShmUploads {
         self.slots.iter().flatten().map(|slot| slot.capacity).sum()
     }
 
-    /// The bytes the buffer holding least holds: 0 until both are made, and
-    /// for one an upload emptied when its memory couldn't be had.
-    pub(super) fn least_room(&self) -> usize {
-        self.slots
-            .iter()
-            .map(|slot| slot.as_ref().map_or(0, |slot| slot.capacity))
-            .min()
-            .unwrap_or(0)
+    /// Times a buffer was made, or made again at another size.
+    pub(super) fn made(&self) -> u64 {
+        self.made
     }
 
     /// Delete the buffers and fences.
