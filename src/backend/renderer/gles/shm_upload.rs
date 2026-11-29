@@ -13,7 +13,10 @@
 //! tiny one through each buffer.
 //!
 //! Two buffers take turns, each with the fence of the upload that last read
-//! it, so a copy rarely waits for the GPU to be done with the previous one.
+//! it, so a copy rarely waits for the GPU to be done with the previous one,
+//! and never for long: past `FENCE_WAIT` the upload goes straight from client
+//! memory instead, as before these buffers, which waits for nothing. A GPU
+//! that stops answering doesn't hold the caller there.
 //!
 //! A buffer too small for an upload is made anew, twice what it held (at
 //! least the upload), and kept. Making one costs on the spot what reserving
@@ -34,6 +37,12 @@ use crate::utils::{Buffer as BufferCoord, Rectangle};
 
 /// An upload slower than this logs where its time went.
 const SLOW: Duration = Duration::from_millis(4);
+
+/// The longest an upload waits for the GPU to be done with a buffer: with
+/// two taking turns the fence has signaled already, or does within a
+/// millisecond; one that takes this long means a GPU far behind or hung, and
+/// the caller (a compositor's event loop) isn't held any longer for it.
+const FENCE_WAIT: Duration = Duration::from_millis(4);
 
 /// Uploads smaller than this go straight from client memory, in strips: the
 /// driver's own staging is cheap at that size.
@@ -110,7 +119,8 @@ impl ShmUploads {
     /// The buffer at `index`, done with by the GPU and holding at least
     /// `bytes`, bound to `PIXEL_UNPACK_BUFFER`. One that holds less is made
     /// anew to hold `capacity` (at least `bytes`), its pages touched; `None`
-    /// if it can't be made.
+    /// if it can't be made, or if the GPU still isn't done with it after
+    /// `FENCE_WAIT` (its fence is kept, for a later call).
     unsafe fn slot(&mut self, gl: &Gles2, index: usize, bytes: usize, capacity: usize) -> Option<&mut Slot> {
         let size = isize::try_from(capacity).ok()?;
         let slot = self.slots[index].get_or_insert_with(|| {
@@ -128,7 +138,13 @@ impl ShmUploads {
         unsafe {
             gl.BindBuffer(ffi::PIXEL_UNPACK_BUFFER, slot.pbo);
             if let Some(fence) = slot.fence.take() {
-                gl.ClientWaitSync(fence, ffi::SYNC_FLUSH_COMMANDS_BIT, u64::MAX);
+                let wait = FENCE_WAIT.as_nanos() as u64;
+                if gl.ClientWaitSync(fence, ffi::SYNC_FLUSH_COMMANDS_BIT, wait) == ffi::TIMEOUT_EXPIRED {
+                    debug!(slot = index, "shm upload buffer still in use by the GPU");
+                    slot.fence = Some(fence);
+                    gl.BindBuffer(ffi::PIXEL_UNPACK_BUFFER, 0);
+                    return None;
+                }
                 gl.DeleteSync(fence);
             }
             if slot.capacity < bytes {

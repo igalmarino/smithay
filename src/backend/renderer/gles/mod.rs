@@ -1091,7 +1091,7 @@ impl ImportMemWl for GlesRenderer {
                         self.shm_uploads.failed = true;
                         warn!(
                             bytes,
-                            "shm upload through pixel unpack buffers failed: uploading directly (told once)"
+                            "shm upload through pixel unpack buffers failed, or the GPU kept one too long: uploading directly (told once)"
                         );
                     }
                     self.gl
