@@ -14,6 +14,11 @@
 //!
 //! Two buffers take turns, each with the fence of the upload that last read
 //! it, so a copy rarely waits for the GPU to be done with the previous one.
+//!
+//! They grow for a larger upload as it comes, up to a limit
+//! (`GlesRenderer::reserve_shm_uploads`, else `DEFAULT_LIMIT`), and are kept:
+//! an upload over it goes straight from client memory, in strips, so a
+//! client's huge buffer doesn't leave buffers of its size behind for good.
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +34,10 @@ const SLOW: Duration = Duration::from_millis(4);
 /// driver's own staging is cheap at that size.
 pub(super) const MIN_BYTES: usize = 256 * 1024;
 
+/// The most a buffer grows to until `GlesRenderer::reserve_shm_uploads`
+/// sets a limit: a 3840x2160 buffer, 8 bytes a pixel.
+const DEFAULT_LIMIT: usize = 3840 * 2160 * 8;
+
 #[derive(Debug)]
 struct Slot {
     pbo: ffi::types::GLuint,
@@ -42,18 +51,37 @@ struct Slot {
 pub(super) struct ShmUploads {
     slots: [Option<Slot>; 2],
     next: usize,
+    /// The most a buffer grows to (`DEFAULT_LIMIT` if `None`).
+    limit: Option<usize>,
     /// Whether a first upload went through them (`GlesRenderer::reserve_shm_uploads`).
     pub(super) warmed: bool,
+    /// Whether an upload through them failed and was told.
+    pub(super) failed: bool,
 }
 
 impl ShmUploads {
+    /// Whether an upload of `bytes` goes through the buffers.
+    pub(super) fn takes(&self, bytes: usize) -> bool {
+        bytes >= MIN_BYTES && bytes <= self.limit.unwrap_or(DEFAULT_LIMIT)
+    }
+
     /// Make both buffers hold at least `bytes`, their pages touched once:
     /// the one-time cost a first upload of that size would otherwise pay.
+    /// They grow up to `limit` (at least `bytes`) from then on, and one
+    /// larger now is made `bytes` again.
     ///
     /// # Safety
     ///
     /// The renderer's context is current.
-    pub(super) unsafe fn reserve(&mut self, gl: &Gles2, bytes: usize) -> bool {
+    pub(super) unsafe fn reserve(&mut self, gl: &Gles2, bytes: usize, limit: usize) -> bool {
+        let limit = limit.max(bytes);
+        self.limit = Some(limit);
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.capacity > limit {
+                // Made anew by `slot`, once the GPU is done with it.
+                slot.capacity = 0;
+            }
+        }
         let reserved = (0..self.slots.len()).all(|index| unsafe { self.slot(gl, index, bytes).is_some() });
         unsafe { gl.BindBuffer(ffi::PIXEL_UNPACK_BUFFER, 0) };
         reserved
@@ -62,6 +90,7 @@ impl ShmUploads {
     /// The buffer at `index`, done with by the GPU and holding at least
     /// `bytes`, bound to `PIXEL_UNPACK_BUFFER`; `None` if it can't be made.
     unsafe fn slot(&mut self, gl: &Gles2, index: usize, bytes: usize) -> Option<&mut Slot> {
+        let size = isize::try_from(bytes).ok()?;
         let slot = self.slots[index].get_or_insert_with(|| {
             let mut pbo = 0;
             unsafe { gl.GenBuffers(1, &mut pbo) };
@@ -81,7 +110,6 @@ impl ShmUploads {
                 gl.DeleteSync(fence);
             }
             if slot.capacity < bytes {
-                let size = isize::try_from(bytes).ok()?;
                 gl.GetError();
                 gl.BufferData(ffi::PIXEL_UNPACK_BUFFER, size, std::ptr::null(), ffi::STREAM_DRAW);
                 let map = gl.MapBufferRange(ffi::PIXEL_UNPACK_BUFFER, 0, size, ffi::MAP_WRITE_BIT);
@@ -211,6 +239,11 @@ impl ShmUploads {
             }
         }
         true
+    }
+
+    /// The bytes the buffers hold.
+    pub(super) fn room(&self) -> usize {
+        self.slots.iter().flatten().map(|slot| slot.capacity).sum()
     }
 
     /// Delete the buffers and fences.
