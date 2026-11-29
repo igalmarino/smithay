@@ -1075,8 +1075,8 @@ impl ImportMemWl for GlesRenderer {
                     .sum();
                 // Large uploads through the renderer's own pixel unpack
                 // buffers (`shm_upload.rs`), the rest straight, in strips.
-                let through_buffers = self.gl_version.major >= 3
-                    && bytes >= shm_upload::MIN_BYTES
+                let takes = self.gl_version.major >= 3 && self.shm_uploads.takes(bytes);
+                let through_buffers = takes
                     && self.shm_uploads.upload(
                         &self.gl,
                         &regions,
@@ -1087,10 +1087,11 @@ impl ImportMemWl for GlesRenderer {
                         type_,
                     );
                 if !through_buffers {
-                    if self.gl_version.major >= 3 && bytes >= shm_upload::MIN_BYTES {
+                    if takes && !self.shm_uploads.failed {
+                        self.shm_uploads.failed = true;
                         warn!(
                             bytes,
-                            "shm upload through pixel unpack buffers failed: uploading directly"
+                            "shm upload through pixel unpack buffers failed: uploading directly (told once)"
                         );
                     }
                     self.gl
@@ -2024,16 +2025,19 @@ impl GlesRenderer {
     /// Make room ahead for shm buffers of up to `bytes` (e.g. an output's
     /// size, as it's set up), so the first upload of that size doesn't pay
     /// the one-time cost of the renderer's pixel unpack buffers
-    /// (`shm_upload.rs`). Returns whether they hold it now: false without
-    /// GLES 3, or for less than uploads go through them for.
+    /// (`shm_upload.rs`). Uploads of up to `limit` bytes (at least `bytes`;
+    /// e.g. every output's size together) go through them from then on,
+    /// growing them as they come; larger ones go straight from client
+    /// memory. Returns whether they hold `bytes` now: false without GLES 3,
+    /// or for less than uploads go through them for.
     #[cfg(feature = "wayland_frontend")]
-    pub fn reserve_shm_uploads(&mut self, bytes: usize) -> Result<bool, GlesError> {
+    pub fn reserve_shm_uploads(&mut self, bytes: usize, limit: usize) -> Result<bool, GlesError> {
         if self.gl_version.major < 3 || bytes < shm_upload::MIN_BYTES {
             return Ok(false);
         }
         unsafe {
             self.egl.make_current()?;
-            if !self.shm_uploads.reserve(&self.gl, bytes) {
+            if !self.shm_uploads.reserve(&self.gl, bytes, limit) {
                 return Ok(false);
             }
             if self.shm_uploads.warmed {
@@ -2081,6 +2085,13 @@ impl GlesRenderer {
             }
             Ok(true)
         }
+    }
+
+    /// The bytes the renderer's pixel unpack buffers for shm uploads hold
+    /// (`reserve_shm_uploads`).
+    #[cfg(feature = "wayland_frontend")]
+    pub fn shm_upload_room(&self) -> usize {
+        self.shm_uploads.room()
     }
 }
 
