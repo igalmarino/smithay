@@ -246,6 +246,16 @@ impl ShmUploads {
         self.slots.iter().flatten().map(|slot| slot.capacity).sum()
     }
 
+    /// The bytes the buffer holding least holds: 0 until both are made, and
+    /// for one an upload emptied when its memory couldn't be had.
+    pub(super) fn least_room(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| slot.as_ref().map_or(0, |slot| slot.capacity))
+            .min()
+            .unwrap_or(0)
+    }
+
     /// Delete the buffers and fences.
     ///
     /// # Safety
