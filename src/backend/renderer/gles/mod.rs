@@ -2027,12 +2027,13 @@ impl GlesRenderer {
     /// the one-time cost of the renderer's pixel unpack buffers
     /// (`shm_upload.rs`). Uploads of up to `limit` bytes (at least `bytes`;
     /// e.g. every output's size together) go through them from then on,
-    /// growing them as they come; larger ones go straight from client
-    /// memory. Returns whether they hold `bytes` now: false without GLES 3,
-    /// or for less than uploads go through them for.
+    /// growing them by doubling as they come; larger ones go straight from
+    /// client memory. Asking again for room that's there costs nothing:
+    /// call it whenever the outputs change. Returns whether they hold
+    /// `bytes` now: false without GLES 3, or if they couldn't be made.
     #[cfg(feature = "wayland_frontend")]
     pub fn reserve_shm_uploads(&mut self, bytes: usize, limit: usize) -> Result<bool, GlesError> {
-        if self.gl_version.major < 3 || bytes < shm_upload::MIN_BYTES {
+        if self.gl_version.major < 3 {
             return Ok(false);
         }
         unsafe {
@@ -2094,13 +2095,12 @@ impl GlesRenderer {
         self.shm_uploads.room()
     }
 
-    /// The bytes each of the renderer's pixel unpack buffers for shm
-    /// uploads holds at least: under what `reserve_shm_uploads` made room
-    /// for, one was emptied since (an upload's allocation failed), and
-    /// reserving again makes it ahead rather than in the next upload.
+    /// Times one of the renderer's pixel unpack buffers for shm uploads was
+    /// made, or made again at another size (reserved, grown for an upload,
+    /// made smaller for a lower limit): each a one-time cost paid then.
     #[cfg(feature = "wayland_frontend")]
-    pub fn shm_upload_least_room(&self) -> usize {
-        self.shm_uploads.least_room()
+    pub fn shm_upload_buffers_made(&self) -> u64 {
+        self.shm_uploads.made()
     }
 }
 
