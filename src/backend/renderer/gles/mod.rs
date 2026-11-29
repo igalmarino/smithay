@@ -2093,6 +2093,15 @@ impl GlesRenderer {
     pub fn shm_upload_room(&self) -> usize {
         self.shm_uploads.room()
     }
+
+    /// The bytes each of the renderer's pixel unpack buffers for shm
+    /// uploads holds at least: under what `reserve_shm_uploads` made room
+    /// for, one was emptied since (an upload's allocation failed), and
+    /// reserving again makes it ahead rather than in the next upload.
+    #[cfg(feature = "wayland_frontend")]
+    pub fn shm_upload_least_room(&self) -> usize {
+        self.shm_uploads.least_room()
+    }
 }
 
 impl Drop for GlesRenderer {
