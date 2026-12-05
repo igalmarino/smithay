@@ -87,6 +87,7 @@ where
                     DmabufFeedbackData {
                         known_default_feedbacks: self.known_default_feedbacks.clone(),
                         surface: None,
+                        last_table: Default::default(),
                     },
                 );
 
@@ -109,6 +110,7 @@ where
                     DmabufFeedbackData {
                         known_default_feedbacks: self.known_default_feedbacks.clone(),
                         surface: Some(surface.downgrade()),
+                        last_table: Default::default(),
                     },
                 );
 
