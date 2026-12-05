@@ -28,6 +28,8 @@ pub(crate) struct InputMethodKeyboard {
     pub grab: Option<ZwpInputMethodKeyboardGrabV2>,
     pub text_input_handle: TextInputHandle,
     pub keymap_id: Option<KeymapFileId>,
+    /// The repeat rate and delay last sent to the grab.
+    pub repeat_info: Option<(i32, i32)>,
 }
 
 /// Handle to an input method instance
@@ -73,6 +75,15 @@ where
             inner.keymap_id = Some(id);
             true
         });
+
+        // The repeat rate and delay can change too (the compositor's
+        // settings): told before the key, so its repeat follows them.
+        let repeat_info = handle.repeat_info();
+        if inner.repeat_info != Some(repeat_info) {
+            let (rate, delay) = repeat_info;
+            inner.grab.as_ref().unwrap().repeat_info(rate, delay);
+            inner.repeat_info = Some(repeat_info);
+        }
 
         // The client resets its state when it receives a new keymap, so send the full modifier
         // state before the key in that case. Otherwise, only send the modifiers if they changed.
@@ -147,6 +158,7 @@ impl<D: SeatHandler + 'static> Dispatch2<ZwpInputMethodKeyboardGrabV2, D> for In
         }
         inner.grab = None;
         inner.keymap_id = None;
+        inner.repeat_info = None;
         drop(inner);
         self.keyboard_handle.unset_grab(state);
     }

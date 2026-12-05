@@ -1665,6 +1665,12 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         self.inner.lock().unwrap().mods_state
     }
 
+    /// The keyboard's key repeat rate and delay, as told to clients.
+    pub fn repeat_info(&self) -> (i32, i32) {
+        let inner = self.inner.lock().unwrap();
+        (inner.repeat_rate, inner.repeat_delay)
+    }
+
     /// Send the input to the focused keyboards
     pub fn input(
         &mut self,
