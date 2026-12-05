@@ -383,28 +383,56 @@ where
     }
 }
 
+/// The largest keymap a virtual keyboard may send. A keymap with many
+/// layouts is a few hundred kilobytes.
+const MAX_KEYMAP_SIZE: usize = 4 * 1024 * 1024;
+
 /// Compile a client-supplied `xkb_v1` keymap, returning it if valid.
+///
+/// The keymap is read rather than mapped: a mapping of `size` bytes past the
+/// end of a shorter file (a bad client, or one that truncates it) faults
+/// with SIGBUS when libxkbcommon reads it, which ends the compositor.
 fn compile_keymap(fd: OwnedFd, size: usize) -> Option<xkb::Keymap> {
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    // SAFETY: we can map the keymap into the memory.
-    let keymap = match unsafe {
-        xkb::Keymap::new_from_fd(
-            &context,
-            fd,
-            size,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-    } {
-        Ok(Some(keymap)) => keymap,
-        Ok(None) => {
-            warn!("Failed to compile virtual keyboard keymap");
-            return None;
-        }
+    use std::os::unix::fs::FileExt;
+
+    if size == 0 || size > MAX_KEYMAP_SIZE {
+        warn!(size, "Virtual keyboard keymap size out of range");
+        return None;
+    }
+    let file = std::fs::File::from(fd);
+    let len = match file.metadata() {
+        Ok(metadata) => metadata.len(),
         Err(err) => {
-            warn!("Failed to map virtual keyboard keymap: {err:?}");
+            warn!("Failed to read virtual keyboard keymap: {err:?}");
             return None;
         }
+    };
+    if len < size as u64 {
+        warn!(size, len, "Virtual keyboard keymap shorter than its size");
+        return None;
+    }
+    let mut buffer = vec![0; size];
+    if let Err(err) = file.read_exact_at(&mut buffer, 0) {
+        warn!("Failed to read virtual keyboard keymap: {err:?}");
+        return None;
+    }
+    // The text ends at its NUL terminator, if it has one.
+    if let Some(nul) = buffer.iter().position(|&b| b == 0) {
+        buffer.truncate(nul);
+    }
+    let Ok(text) = String::from_utf8(buffer) else {
+        warn!("Virtual keyboard keymap isn't text");
+        return None;
+    };
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let Some(keymap) = xkb::Keymap::new_from_string(
+        &context,
+        text,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    ) else {
+        warn!("Failed to compile virtual keyboard keymap");
+        return None;
     };
 
     Some(keymap)
