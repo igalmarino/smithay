@@ -225,6 +225,7 @@ mod atoms {
             WM_TAKE_FOCUS,
             WM_DELETE_WINDOW,
             WM_CHANGE_STATE,
+            _NET_CLOSE_WINDOW,
             _NET_WM_NAME,
             _NET_WM_MOVERESIZE,
             _NET_WM_PID,
@@ -520,6 +521,13 @@ pub trait XwmHandler {
         currently_active_window: Option<X11Surface>,
     ) {
         let _ = (xwm, window, timestamp, currently_active_window);
+    }
+
+    /// A client (a pager, a taskbar, `wmctrl -c`) asks to close a window
+    /// (`_NET_CLOSE_WINDOW`), as the user closing it would: the compositor
+    /// would usually call [`X11Surface::close`].
+    fn close_window_request(&mut self, xwm: XwmId, window: X11Surface, timestamp: u32) {
+        let _ = (xwm, window, timestamp);
     }
 
     /// Window has responded to a `_NET_WM_PING` request.
@@ -992,6 +1000,7 @@ impl X11Wm {
             atoms._NET_WM_STATE_STICKY,
             atoms._NET_WM_STATE_DEMANDS_ATTENTION,
             atoms._NET_ACTIVE_WINDOW,
+            atoms._NET_CLOSE_WINDOW,
             atoms._NET_WM_MOVERESIZE,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLIENT_LIST_STACKING,
@@ -2834,6 +2843,13 @@ where
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                         drop(_guard);
                         state.active_window_request(xwm_id, surface, timestamp, currently_active_window);
+                    }
+                }
+                x if x == xwm.atoms._NET_CLOSE_WINDOW => {
+                    let timestamp = msg.data.as_data32()[0];
+                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                        drop(_guard);
+                        state.close_window_request(xwm_id, surface, timestamp);
                     }
                 }
                 x if x == xwm.atoms.WM_PROTOCOLS => {
