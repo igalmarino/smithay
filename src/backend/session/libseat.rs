@@ -25,7 +25,7 @@ use calloop::{
 
 use crate::backend::session::{AsErrno, Event as SessionEvent, Session};
 
-use tracing::{debug, info_span, instrument};
+use tracing::{debug, error, info_span, instrument};
 
 #[derive(Debug)]
 struct LibSeatSessionImpl {
@@ -212,7 +212,12 @@ impl EventSource for LibSeatSessionNotifier {
         F: FnMut(SessionEvent, &mut ()),
     {
         if Some(token) == self.token {
-            self.internal.seat.borrow_mut().dispatch(0).unwrap();
+            // The seat daemon (seatd, logind) went away: the session is lost,
+            // which the compositor should get to handle rather than a panic.
+            if let Err(err) = self.internal.seat.borrow_mut().dispatch(0) {
+                error!("Failed to dispatch the seat: {err}");
+                return Err(Error::SessionLost);
+            }
         }
 
         let internal = &self.internal;
@@ -225,7 +230,9 @@ impl EventSource for LibSeatSessionNotifier {
                     }
                     SeatEvent::Disable => {
                         internal.active.store(false, Ordering::SeqCst);
-                        internal.seat.borrow_mut().disable().unwrap();
+                        if let Err(err) = internal.seat.borrow_mut().disable() {
+                            error!("Failed to acknowledge disabling the seat: {err}");
+                        }
                         callback(SessionEvent::PauseSession, &mut ());
                     }
                 },
