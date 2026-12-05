@@ -2366,6 +2366,16 @@ where
                                     match read_selection_callback(&xwm.conn, &xwm.atoms, fd.as_fd(), transfer)
                                     {
                                         Ok(OutgoingAction::WaitForReadable) => {
+                                            // A chunk waits for the requestor to delete
+                                            // the property: stop reading until it does,
+                                            // or a requestor that never does makes us
+                                            // hold all the source writes.
+                                            if transfer.incr
+                                                && transfer.property_set
+                                                && transfer.source_data.len() >= INCR_CHUNK_SIZE
+                                            {
+                                                return Ok(PostAction::Disable);
+                                            }
                                             return Ok(PostAction::Continue);
                                         } // transfer ongoing
                                         Ok(OutgoingAction::Done) => {
@@ -2511,6 +2521,11 @@ where
                         let len = transfer.flush_data()?;
                         let requestor = transfer.request.requestor;
                         trace!(requestor, len, "Send data chunk");
+
+                        // Reading again, if it stopped for this delete.
+                        if let Some(token) = transfer.token.as_ref() {
+                            let _ = loop_handle.enable(token);
+                        }
 
                         if transfer.token.is_none() {
                             if len > 0 || !transfer.sent_finished {
