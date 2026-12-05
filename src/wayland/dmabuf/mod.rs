@@ -455,10 +455,30 @@ impl DmabufFeedback {
         if feedback.version() <= 5 {
             feedback.main_device(self.0.main_device.to_ne_bytes().to_vec());
         }
-        feedback.format_table(
-            self.0.format_table.file.as_fd(),
-            self.0.format_table.file.size() as u32,
-        );
+        // The table again only if it changed: the tranches' indices refer to
+        // the last one the object received, and each table sent is a new fd
+        // in the client, which some keep (switching between the scanout and
+        // the render feedback would otherwise run them out of fds).
+        let table_changed = feedback.data::<DmabufFeedbackData>().is_none_or(|data| {
+            let mut last = data.last_table.lock().unwrap();
+            let same = last
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|last| {
+                    Arc::ptr_eq(&last, &self.0)
+                        || last.format_table.formats.iter().eq(&self.0.format_table.formats)
+                });
+            if !same {
+                *last = Some(Arc::downgrade(&self.0));
+            }
+            !same
+        });
+        if table_changed {
+            feedback.format_table(
+                self.0.format_table.file.as_fd(),
+                self.0.format_table.file.size() as u32,
+            );
+        }
 
         for tranche in self
             .0
@@ -816,6 +836,8 @@ pub struct DmabufFeedbackData {
     known_default_feedbacks:
         Arc<Mutex<Vec<wayland_server::Weak<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>>>>,
     surface: Option<wayland_server::Weak<wayland_server::protocol::wl_surface::WlSurface>>,
+    /// The feedback whose format table this object received last.
+    last_table: Mutex<Option<std::sync::Weak<DmabufFeedbackInner>>>,
 }
 
 /// Data associated with a pending [`Dmabuf`] import.
