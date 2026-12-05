@@ -2496,6 +2496,11 @@ impl WaylandFocus for X11Surface {
     }
 }
 
+/// The most rectangles of an opaque region read from `_NET_WM_OPAQUE_REGION`.
+/// The region is a hint for drawing less; a longer one is ignored rather
+/// than costing every frame it's drawn in.
+const MAX_OPAQUE_RECTS: u32 = 256;
+
 fn fetch_opaque_regions(
     conn: &Arc<RustConnection>,
     window: X11Window,
@@ -2503,10 +2508,18 @@ fn fetch_opaque_regions(
     client_scale: Option<&Arc<AtomicF64>>,
 ) -> Result<Option<RegionAttributes>, ConnectionError> {
     let reply = conn
-        .get_property(false, window, property_atom, AtomEnum::CARDINAL, 0, u32::MAX)?
+        .get_property(
+            false,
+            window,
+            property_atom,
+            AtomEnum::CARDINAL,
+            0,
+            MAX_OPAQUE_RECTS * 4,
+        )?
         .reply_unchecked()?;
 
     let opaque_region = reply
+        .filter(|reply| reply.bytes_after == 0)
         .and_then(|reply| {
             reply.value32().map(|values| {
                 let client_scale = client_scale
