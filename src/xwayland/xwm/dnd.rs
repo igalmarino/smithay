@@ -39,7 +39,7 @@ use crate::{
         dnd::{DnDGrab, DndAction, DndFocus, DndGrabHandler, OfferData, Source, SourceMetadata},
         pointer::Focus,
     },
-    utils::{IsAlive, Logical, Point, Serial},
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
     xwayland::{
         X11Surface, XwmHandler,
         xwm::{Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom, selection::XWmSelection},
@@ -547,31 +547,84 @@ impl XWmDnd {
         Ok(())
     }
 
-    pub fn handle_leave(&mut self, leave_msg: ClientMessageData) -> Result<(), ReplyOrIdError> {
-        if let Some(drag) = self.active_drag.as_mut() {
-            let mut state = drag.state.lock().unwrap();
+    /// The X11 source sent `XdndLeave` to the proxy window.
+    ///
+    /// With the proxy still mapped, the pointer is still over a Wayland surface: the source
+    /// didn't move on to an X11 window (the proxy is unmapped then), it cancelled its drag
+    /// (Escape, in GTK and Qt). The drag this crate started on the Wayland side ends too,
+    /// cancelled, or the surface under the pointer would keep its offer and the button's
+    /// release would drop on it.
+    pub fn handle_leave<D>(
+        data: &mut D,
+        id: XwmId,
+        leave_msg: ClientMessageData,
+    ) -> Result<(), ReplyOrIdError>
+    where
+        D: XwmHandler + SeatHandler + DndGrabHandler + 'static,
+        <D as SeatHandler>::PointerFocus: DndFocus<D>,
+        <D as SeatHandler>::TouchFocus: DndFocus<D>,
+    {
+        let dnd = &mut data.xwm_state(id).dnd;
+        let Some(drag) = dnd.active_drag.as_mut() else {
+            return Ok(());
+        };
+        let mut state = drag.state.lock().unwrap();
 
-            let data = leave_msg.as_data32();
-            trace!("Got XDND leave msg: {:?}", data);
+        let msg = leave_msg.as_data32();
+        trace!("Got XDND leave msg: {:?}", msg);
 
-            if state.source.is_none_or(|w| w != data[0]) {
-                debug!(
-                    "Received XdndLeave from unknown source (got: {}, expected: {:?}), ignoring..",
-                    data[0], state.source
-                );
-                return Ok(());
+        if state.source.is_none_or(|w| w != msg[0]) {
+            debug!(
+                "Received XdndLeave from unknown source (got: {}, expected: {:?}), ignoring..",
+                msg[0], state.source
+            );
+            return Ok(());
+        }
+        let _ = state.source.take();
+
+        state.x11 = X11State::Left;
+        let cancelled = state.mapped && matches!(&state.wayland, &WlState::Active);
+
+        if matches!(&state.wayland, &WlState::GotFd(_, _) | &WlState::Dropped) {
+            state.wayland = WlState::Finished;
+        }
+        let drag_state = drag.state.clone();
+        if cancelled || matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
+            std::mem::drop(state);
+            dnd.active_drag.take();
+            dnd.xdnd_active.store(false, Ordering::Release);
+        } else {
+            std::mem::drop(state);
+        }
+        if !cancelled {
+            return Ok(());
+        }
+
+        trace!("XDND source left over a Wayland surface: the drag is cancelled");
+        let ours = |source: &XwmDndSource| Arc::ptr_eq(&source.state, &drag_state);
+        let seats = data.seat_state().seats.clone();
+        for seat in seats {
+            if let Some(pointer) = seat.get_pointer() {
+                let is_ours = pointer
+                    .with_grab(|_, grab| {
+                        grab.downcast_ref::<DnDGrab<D, XwmDndSource, <D as SeatHandler>::PointerFocus>>()
+                            .is_some_and(|grab| ours(grab.source()))
+                    })
+                    .unwrap_or(false);
+                if is_ours {
+                    pointer.unset_grab(data, SERIAL_COUNTER.next_serial(), InputTime::now());
+                }
             }
-            let _ = state.source.take();
-
-            state.x11 = X11State::Left;
-
-            if matches!(&state.wayland, &WlState::GotFd(_, _) | &WlState::Dropped) {
-                state.wayland = WlState::Finished;
-            }
-            if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
-                std::mem::drop(state);
-                self.active_drag.take();
-                self.xdnd_active.store(false, Ordering::Release);
+            if let Some(touch) = seat.get_touch() {
+                let is_ours = touch
+                    .with_grab(|_, grab| {
+                        grab.downcast_ref::<DnDGrab<D, XwmDndSource, <D as SeatHandler>::TouchFocus>>()
+                            .is_some_and(|grab| ours(grab.source()))
+                    })
+                    .unwrap_or(false);
+                if is_ours {
+                    touch.unset_grab(data);
+                }
             }
         }
         Ok(())

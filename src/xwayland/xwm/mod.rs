@@ -2923,7 +2923,8 @@ where
                     xwm.dnd.handle_position(msg.data)?;
                 }
                 x if x == xwm.atoms.XdndLeave => {
-                    xwm.dnd.handle_leave(msg.data)?;
+                    drop(_guard);
+                    XWmDnd::handle_leave(state, xwm_id, msg.data)?;
                 }
                 x if x == xwm.atoms.XdndDrop => {
                     xwm.dnd.handle_drop(msg.data)?;
