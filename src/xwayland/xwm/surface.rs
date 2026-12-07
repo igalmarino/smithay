@@ -1724,12 +1724,10 @@ impl X11Surface {
         .map(|reply| {
             reply.and_then(|reply| {
                 reply.value32().and_then(|mut values| {
-                    Some(FrameExtents::new(
-                        (values.next()? as i32).max(0),
-                        (values.next()? as i32).max(0),
-                        (values.next()? as i32).max(0),
-                        (values.next()? as i32).max(0),
-                    ))
+                    // A side wider than any X window can be (X's sizes are 16 bits) is the
+                    // client's mistake: kept within that, `geometry`'s arithmetic can't overflow.
+                    let mut side = || Some((values.next()? as i32).clamp(0, u16::MAX.into()));
+                    Some(FrameExtents::new(side()?, side()?, side()?, side()?))
                 })
             })
         })
