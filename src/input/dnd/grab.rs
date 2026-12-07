@@ -105,6 +105,14 @@ where
     }
 }
 
+#[cfg(feature = "xwayland")]
+impl<D: SeatHandler, S: Source, F: DndFocus<D> + 'static> DnDGrab<D, S, F> {
+    /// The drag's data source.
+    pub(crate) fn source(&self) -> &Arc<S> {
+        &self.data_source
+    }
+}
+
 impl<D: SeatHandler, S: Source> DnDGrab<D, S, D::TouchFocus>
 where
     D::TouchFocus: DndFocus<D>,
