@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn latin_1_without_escapes() {
-        assert_eq!(decode(b"Untitled 1 - caf\xe9"), "Untitled 1 - caf\u{e9}");
+        assert_eq!(decode(b"Untitled 1 - \xa9 2026"), "Untitled 1 - \u{a9} 2026");
     }
 
     #[test]
