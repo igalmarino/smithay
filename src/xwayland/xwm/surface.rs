@@ -1530,7 +1530,7 @@ impl X11Surface {
             })
     }
 
-    fn change_net_state(&self, added: &[Atom], removed: &[Atom]) -> Result<(), ConnectionError> {
+    pub(super) fn change_net_state(&self, added: &[Atom], removed: &[Atom]) -> Result<(), ConnectionError> {
         let mut state = self.state.lock().unwrap();
 
         let mut changed = false;
