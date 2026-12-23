@@ -2016,6 +2016,7 @@ impl X11Surface {
         match reply.type_ {
             x if x == AtomEnum::STRING.into() => Ok(Some(WINDOWS_1252.decode(&bytes).0.to_string())),
             x if x == self.atoms.UTF8_STRING => Ok(String::from_utf8(bytes).ok()),
+            x if x == self.atoms.COMPOUND_TEXT => Ok(Some(super::compound_text::decode(&bytes))),
             _ => Ok(None),
         }
     }
