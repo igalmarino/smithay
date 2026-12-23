@@ -354,7 +354,9 @@ pub fn write_selection_callback(
     match transfer.write_selection(fd) {
         Ok(true) => {
             if transfer.incr {
+                // the chunk is out: the owner sets the next one
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");
@@ -362,11 +364,22 @@ pub fn write_selection_callback(
             }
         }
         Ok(false) => Ok(IncomingAction::WaitForWritable),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(IncomingAction::WaitForWritable)
+        }
         Err(err) => {
             warn!(?err, "Transfer errored");
+            // nobody reads it any more
+            transfer.source_data.clear();
             if transfer.incr {
                 // even if it failed, we still need to drain the incr transfer
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 Ok(IncomingAction::Done)
