@@ -1579,6 +1579,43 @@ impl X11Surface {
         }
     }
 
+    /// Give this window X's input focus, as its [`WmInputModel`] says.
+    pub(super) fn give_focus(&self) -> Result<(), ConnectionError> {
+        let (set_input_focus, send_take_focus) = match self.input_model() {
+            WmInputModel::None => return Ok(()),
+            WmInputModel::Passive => (true, false),
+            WmInputModel::LocallyActive => (true, true),
+            WmInputModel::GloballyActive => (false, true),
+        };
+        let Some(conn) = self.conn.upgrade() else {
+            return Ok(());
+        };
+        let gave = |sequence| {
+            if let Some(release) = &self.focus_release {
+                release.gave(self.window, sequence);
+            }
+        };
+        if set_input_focus {
+            gave(
+                conn.set_input_focus(InputFocus::NONE, self.window, x11rb::CURRENT_TIME)?
+                    .sequence_number(),
+            );
+        }
+        if send_take_focus {
+            let event = ClientMessageEvent::new(
+                32,
+                self.window,
+                self.atoms.WM_PROTOCOLS,
+                [self.atoms.WM_TAKE_FOCUS, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            let cookie = conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
+            if !set_input_focus {
+                gave(cookie.sequence_number());
+            }
+        }
+        conn.flush()
+    }
+
     pub(super) fn update_properties(&self) -> Result<(), ConnectionError> {
         self.update_title()?;
         self.update_class()?;
@@ -2204,41 +2241,16 @@ impl IsAlive for X11Surface {
 
 impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
     fn enter(&self, seat: &Seat<D>, data: &mut D, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
-        let (set_input_focus, send_take_focus) = match self.input_model() {
-            WmInputModel::None => return,
-            WmInputModel::Passive => (true, false),
-            WmInputModel::LocallyActive => (true, true),
-            WmInputModel::GloballyActive => (false, true),
-        };
+        if self.input_model() == WmInputModel::None {
+            return;
+        }
 
         if let Some(release) = &self.focus_release {
             release.cancel();
         }
 
-        if let Some(conn) = self.conn.upgrade() {
-            if set_input_focus {
-                if let Err(err) = conn.set_input_focus(InputFocus::NONE, self.window, x11rb::CURRENT_TIME) {
-                    warn!("Unable to set focus for X11Surface ({:?}): {}", self.window, err);
-                }
-            }
-
-            if send_take_focus {
-                let event = ClientMessageEvent::new(
-                    32,
-                    self.window,
-                    self.atoms.WM_PROTOCOLS,
-                    [self.atoms.WM_TAKE_FOCUS, x11rb::CURRENT_TIME, 0, 0, 0],
-                );
-                if let Err(err) = conn.send_event(false, self.window, EventMask::NO_EVENT, event) {
-                    warn!(
-                        "Unable to send take focus event for X11Surface ({:?}): {}",
-                        self.window, err
-                    );
-                }
-                let _ = conn.flush();
-            }
-
-            let _ = conn.flush();
+        if let Err(err) = self.give_focus() {
+            warn!("Unable to set focus for X11Surface ({:?}): {}", self.window, err);
         }
 
         let mut state = self.state.lock().unwrap();

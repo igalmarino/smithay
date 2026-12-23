@@ -158,7 +158,7 @@ use std::{
         net::UnixStream,
     },
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -536,6 +536,15 @@ pub trait XwmHandler {
         let _ = (xwm, window, timestamp, currently_active_window);
     }
 
+    /// An X11 client gave X's input focus itself (`XSetInputFocus`), to `window` or, `None`, to no
+    /// window: not where the compositor put it, whose keys reach X's focus.
+    ///
+    /// The compositor would focus `window` if it lets the client (another window of the app that
+    /// has the keyboard), and [`X11Wm::restore_focus`] otherwise.
+    fn focus_taken(&mut self, xwm: XwmId, window: Option<X11Surface>) {
+        let _ = (xwm, window);
+    }
+
     /// A client (a pager, a taskbar, `wmctrl -c`) asks to close a window
     /// (`_NET_CLOSE_WINDOW`), as the user closing it would: the compositor
     /// would usually call [`X11Surface::close`].
@@ -730,8 +739,18 @@ impl Drop for X11Wm {
     }
 }
 
+/// The window the compositor gave X's input focus to last (`NONE`: to none).
+#[derive(Debug)]
+struct GivenFocus {
+    window: X11Window,
+    /// The request that gave it, until an event shows that X has handled it: those before tell of
+    /// the focus as it was.
+    unhandled: Option<u16>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FocusReleaseHandle {
+    given: Arc<Mutex<GivenFocus>>,
     pending: Arc<AtomicBool>,
     signal: ping::Ping,
     conn: Weak<RustConnection>,
@@ -742,6 +761,10 @@ impl FocusReleaseHandle {
         let (signal, source) = ping::make_ping()?;
         Ok((
             Self {
+                given: Arc::new(Mutex::new(GivenFocus {
+                    window: x11rb::NONE,
+                    unhandled: None,
+                })),
                 pending: Arc::new(AtomicBool::new(false)),
                 signal,
                 conn: Arc::downgrade(conn),
@@ -764,10 +787,42 @@ impl FocusReleaseHandle {
             return;
         }
         let Some(conn) = self.conn.upgrade() else { return };
-        if let Err(err) = conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME) {
+        if let Err(err) = self.release(&conn) {
             warn!("Unable to release X11 keyboard focus: {}", err);
         }
-        let _ = conn.flush();
+    }
+
+    fn release(&self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        let cookie = conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)?;
+        self.gave(x11rb::NONE, cookie.sequence_number());
+        conn.flush()
+    }
+
+    /// The request `sequence` gave the focus to `window`.
+    fn gave(&self, window: X11Window, sequence: u64) {
+        *self.given.lock().unwrap() = GivenFocus {
+            window,
+            unhandled: Some(sequence as u16),
+        };
+    }
+
+    /// An event sent once X had handled the request `sequence`.
+    fn handled(&self, sequence: u16) {
+        let mut given = self.given.lock().unwrap();
+        // Sequence numbers wrap around: up to half their range ahead is later.
+        if given
+            .unhandled
+            .is_some_and(|unhandled| sequence.wrapping_sub(unhandled) <= u16::MAX / 2)
+        {
+            given.unhandled = None;
+        }
+    }
+
+    /// Whether X's focus going to `window`, by the last event `handled`, isn't the compositor's
+    /// doing.
+    fn is_taken(&self, window: X11Window) -> bool {
+        let given = self.given.lock().unwrap();
+        given.unhandled.is_none() && given.window != window
     }
 }
 
@@ -1446,6 +1501,17 @@ impl X11Wm {
         Ok(owner != x11rb::NONE && owner != *selection.window)
     }
 
+    /// Give X's input focus back to the window that had it from the compositor (its last
+    /// [`KeyboardTarget::enter`](crate::input::keyboard::KeyboardTarget::enter)), or to none if
+    /// the keyboard isn't on an X11 window: after [`XwmHandler::focus_taken`].
+    pub fn restore_focus(&self) -> Result<(), ConnectionError> {
+        let window = self.focus_release.given.lock().unwrap().window;
+        match self.windows.iter().find(|w| w.window_id() == window) {
+            Some(surface) => surface.give_focus(),
+            None => self.focus_release.release(&self.conn),
+        }
+    }
+
     /// Request to transfer the active `selection` for the provided `mime_type` to the provided file descriptor.
     pub fn send_selection(
         &mut self,
@@ -1670,6 +1736,7 @@ where
 
     let mut should_ignore = false;
     if let Some(seqno) = event.wire_sequence_number() {
+        xwm.focus_release.handled(seqno);
         // Check sequences_to_ignore and remove entries with old (=smaller) numbers.
         while let Some(&Reverse(to_ignore)) = xwm.sequences_to_ignore.peek() {
             // Sequence numbers can wrap around, so we cannot simply check for
@@ -2615,12 +2682,18 @@ where
                 AtomEnum::WINDOW,
                 &[x11rb::NONE],
             )?;
+            if !matches!(n.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
+                && xwm.focus_release.is_taken(x11rb::NONE)
+            {
+                drop(_guard);
+                state.focus_taken(xwm_id, None);
+            }
         }
         Event::FocusIn(n)
             if n.detail != NotifyDetail::POINTER
                 && !matches!(n.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) =>
         {
-            if xwm.windows.iter().any(|x| x.window_id() == n.event) {
+            if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.event).cloned() {
                 conn.change_property32(
                     PropMode::REPLACE,
                     xwm.screen.root,
@@ -2628,6 +2701,10 @@ where
                     AtomEnum::WINDOW,
                     &[n.event],
                 )?;
+                if xwm.focus_release.is_taken(n.event) {
+                    drop(_guard);
+                    state.focus_taken(xwm_id, Some(surface));
+                }
             }
         }
         Event::ClientMessage(msg) => {
