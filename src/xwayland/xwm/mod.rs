@@ -2490,9 +2490,11 @@ where
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
+                        // Not deleted as it's read: that asks the owner for the next chunk,
+                        // which `write_selection_callback` does once this one is written.
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
