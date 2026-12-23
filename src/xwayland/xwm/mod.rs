@@ -547,6 +547,12 @@ pub trait XwmHandler {
         let _ = (xwm, window);
     }
 
+    /// A client asked for its window to be left off taskbars or pagers, or not any more
+    /// ([`X11Surface::is_skip_taskbar`], [`X11Surface::is_skip_pager`]).
+    fn skip_taskbar_changed(&mut self, xwm: XwmId, window: X11Surface) {
+        let _ = (xwm, window);
+    }
+
     /// A client (a pager, a taskbar, `wmctrl -c`) asks to close a window
     /// (`_NET_CLOSE_WINDOW`), as the user closing it would: the compositor
     /// would usually call [`X11Surface::close`].
@@ -2828,124 +2834,93 @@ where
                             .map(|reply| String::from_utf8(reply.name)),
                     );
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                        let atoms = xwm.atoms;
                         drop(_guard);
-                        match &data[1..=2] {
-                            &[x, y]
-                                if (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ
-                                    && y == xwm.atoms._NET_WM_STATE_MAXIMIZED_VERT)
-                                    || (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_VERT
-                                        && y == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ) =>
-                            {
-                                match data[0] {
-                                    0 => {
-                                        if surface.is_maximized() {
-                                            state.unmaximize_request(xwm_id, surface)
-                                        }
-                                    }
-                                    1 => {
-                                        if !surface.is_maximized() {
-                                            state.maximize_request(xwm_id, surface)
-                                        }
-                                    }
-                                    2 => {
-                                        if surface.is_maximized() {
-                                            state.unmaximize_request(xwm_id, surface)
-                                        } else {
-                                            state.maximize_request(xwm_id, surface)
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                        // The two halves of one thing to a compositor, asked together.
+                        let maximized = [
+                            atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                            atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                        ];
+                        let (first, second) = if maximized.iter().all(|half| data[1..=2].contains(half)) {
+                            match (data[0], surface.is_maximized()) {
+                                (0 | 2, true) => state.unmaximize_request(xwm_id, surface.clone()),
+                                (1 | 2, false) => state.maximize_request(xwm_id, surface.clone()),
+                                _ => {}
                             }
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_FULLSCREEN) => {
-                                match data[0] {
-                                    0 => state.unfullscreen_request(xwm_id, surface),
-                                    1 => state.fullscreen_request(xwm_id, surface),
-                                    2 => {
-                                        if surface.is_fullscreen() {
-                                            state.unfullscreen_request(xwm_id, surface)
-                                        } else {
-                                            state.fullscreen_request(xwm_id, surface)
-                                        }
+                            (None, None)
+                        } else {
+                            (Some(data[1]), Some(data[2]).filter(|atom| *atom != data[1]))
+                        };
+                        // Up to two states in a message, each on its own.
+                        for atom in first.into_iter().chain(second) {
+                            let asked = |now: bool| match data[0] {
+                                0 => Some(false),
+                                1 => Some(true),
+                                2 => Some(!now),
+                                _ => None,
+                            };
+                            let surface = surface.clone();
+                            match atom {
+                                x if x == atoms._NET_WM_STATE_FULLSCREEN => {
+                                    match asked(surface.is_fullscreen()) {
+                                        Some(true) => state.fullscreen_request(xwm_id, surface),
+                                        Some(false) => state.unfullscreen_request(xwm_id, surface),
+                                        None => {}
                                     }
-                                    _ => {}
                                 }
+                                x if x == atoms._NET_WM_STATE_MODAL => match asked(surface.is_modal()) {
+                                    Some(true) => state.modal_request(xwm_id, surface),
+                                    Some(false) => state.unmodal_request(xwm_id, surface),
+                                    None => {}
+                                },
+                                x if x == atoms._NET_WM_STATE_ABOVE => match asked(surface.is_above()) {
+                                    Some(true) => state.above_request(xwm_id, surface),
+                                    Some(false) => state.unabove_request(xwm_id, surface),
+                                    None => {}
+                                },
+                                x if x == atoms._NET_WM_STATE_BELOW => match asked(surface.is_below()) {
+                                    Some(true) => state.below_request(xwm_id, surface),
+                                    Some(false) => state.unbelow_request(xwm_id, surface),
+                                    None => {}
+                                },
+                                x if x == atoms._NET_WM_STATE_STICKY => match asked(surface.is_sticky()) {
+                                    Some(true) => state.stick_request(xwm_id, surface),
+                                    Some(false) => state.unstick_request(xwm_id, surface),
+                                    None => {}
+                                },
+                                x if x == atoms._NET_WM_STATE_SHADED => match asked(surface.is_shaded()) {
+                                    Some(true) => state.shade_request(xwm_id, surface),
+                                    Some(false) => state.unshade_request(xwm_id, surface),
+                                    None => {}
+                                },
+                                x if x == atoms._NET_WM_STATE_DEMANDS_ATTENTION => {
+                                    match asked(surface.demands_attention()) {
+                                        Some(true) => state.demands_attention_request(xwm_id, surface),
+                                        Some(false) => state.undemands_attention_request(xwm_id, surface),
+                                        None => {}
+                                    }
+                                }
+                                // Nothing to decide: kept as the client says.
+                                x if x == atoms._NET_WM_STATE_SKIP_TASKBAR
+                                    || x == atoms._NET_WM_STATE_SKIP_PAGER =>
+                                {
+                                    let now = if x == atoms._NET_WM_STATE_SKIP_TASKBAR {
+                                        surface.is_skip_taskbar()
+                                    } else {
+                                        surface.is_skip_pager()
+                                    };
+                                    let Some(skip) = asked(now).filter(|skip| *skip != now) else {
+                                        continue;
+                                    };
+                                    if skip {
+                                        surface.change_net_state(&[x], &[])?;
+                                    } else {
+                                        surface.change_net_state(&[], &[x])?;
+                                    }
+                                    state.skip_taskbar_changed(xwm_id, surface);
+                                }
+                                _ => {}
                             }
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_MODAL) => match data[0] {
-                                0 => state.unmodal_request(xwm_id, surface),
-                                1 => state.modal_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_modal() {
-                                        state.unmodal_request(xwm_id, surface)
-                                    } else {
-                                        state.modal_request(xwm_id, surface)
-                                    }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_ABOVE) => match data[0] {
-                                0 => state.unabove_request(xwm_id, surface),
-                                1 => state.above_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_above() {
-                                        state.unabove_request(xwm_id, surface)
-                                    } else {
-                                        state.above_request(xwm_id, surface)
-                                    }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_BELOW) => match data[0] {
-                                0 => state.unbelow_request(xwm_id, surface),
-                                1 => state.below_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_below() {
-                                        state.unbelow_request(xwm_id, surface)
-                                    } else {
-                                        state.below_request(xwm_id, surface)
-                                    }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_STICKY) => match data[0] {
-                                0 => state.unstick_request(xwm_id, surface),
-                                1 => state.stick_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_sticky() {
-                                        state.unstick_request(xwm_id, surface)
-                                    } else {
-                                        state.stick_request(xwm_id, surface)
-                                    }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_SHADED) => match data[0] {
-                                0 => state.unshade_request(xwm_id, surface),
-                                1 => state.shade_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_shaded() {
-                                        state.unshade_request(xwm_id, surface)
-                                    } else {
-                                        state.shade_request(xwm_id, surface)
-                                    }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_DEMANDS_ATTENTION) => {
-                                match data[0] {
-                                    0 => state.undemands_attention_request(xwm_id, surface),
-                                    1 => state.demands_attention_request(xwm_id, surface),
-                                    2 => {
-                                        if surface.demands_attention() {
-                                            state.undemands_attention_request(xwm_id, surface)
-                                        } else {
-                                            state.demands_attention_request(xwm_id, surface)
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
