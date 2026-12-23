@@ -1966,6 +1966,8 @@ where
         }
         Event::ConfigureRequest(r) => {
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == r.window).cloned() {
+                // Only a window without the flag asks (see `MapRequest`).
+                surface.state.lock().unwrap().override_redirect = false;
                 drop(_guard);
 
                 let client_scale = xwm.client_scale.load(Ordering::Acquire);
@@ -2053,8 +2055,18 @@ where
                     },
                 );
             } else if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
-                if surface.is_override_redirect() {
-                    surface.state.lock().unwrap().last_configure = geometry;
+                // The client may have set the flag since it created the window (or since it mapped
+                // it, which is of no effect).
+                let follows = {
+                    let mut state = surface.state.lock().unwrap();
+                    let follows = n.override_redirect && state.mapped_onto.is_none();
+                    if follows {
+                        state.override_redirect = true;
+                        state.last_configure = geometry;
+                    }
+                    follows
+                };
+                if follows {
                     drop(_guard);
                     state.configure_notify(
                         xwm_id,
