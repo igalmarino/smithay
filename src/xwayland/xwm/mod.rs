@@ -189,6 +189,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+mod compound_text;
 mod dnd;
 mod mwm;
 pub use self::mwm::*;
@@ -227,6 +228,7 @@ mod atoms {
             WM_CHANGE_STATE,
             _NET_CLOSE_WINDOW,
             _NET_WM_NAME,
+            COMPOUND_TEXT,
             _NET_WM_MOVERESIZE,
             _NET_WM_PID,
             _NET_WM_WINDOW_OPACITY,
@@ -1085,6 +1087,7 @@ impl X11Wm {
             atoms._NET_ACTIVE_WINDOW,
             atoms._NET_WM_DESKTOP,
             atoms._NET_CLOSE_WINDOW,
+            atoms._NET_WM_NAME,
             atoms._NET_WM_MOVERESIZE,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLIENT_LIST_STACKING,
