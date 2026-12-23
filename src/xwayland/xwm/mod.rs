@@ -920,8 +920,8 @@ impl X11Wm {
         // Create an X11 connection. XWayland only uses screen 0.
         let screen = 0;
         let stream = DefaultStream::from_unix_stream(connection)?.0;
-        let conn = RustConnection::connect_to_stream(stream, screen)?;
-        let atoms = Atoms::new(&conn)?.reply()?;
+        let conn = Arc::new(RustConnection::connect_to_stream(stream, screen)?);
+        let atoms = Atoms::new(&*conn)?.reply()?;
         let screen = conn.setup().roots[0].clone();
         let randr_primary = conn.randr_get_output_primary(screen.root)?.reply()?.output;
 
@@ -944,9 +944,9 @@ impl X11Wm {
         };
 
         {
-            let font = FontWrapper::open_font(&conn, "cursor".as_bytes())?;
+            let font = FontWrapper::open_font(&*conn, "cursor".as_bytes())?;
             let cursor = CursorWrapper::create_glyph_cursor(
-                &conn,
+                &*conn,
                 font.font(),
                 font.font(),
                 68,
@@ -975,6 +975,21 @@ impl X11Wm {
             // Watch for primary output changes
             conn.randr_select_input(screen.root, NotifyMask::OUTPUT_CHANGE | NotifyMask::SCREEN_CHANGE)?;
         }
+
+        // Before any X11 client is accepted: one that takes a selection at once (the program
+        // Xwayland was started for) would be missed.
+        let _xfixes_data = conn
+            .query_extension(x11rb::protocol::xfixes::X11_EXTENSION_NAME.as_bytes())?
+            .reply_unchecked()?
+            .ok_or(ConnectionError::UnsupportedExtension)?;
+        if !_xfixes_data.present {
+            return Err(ConnectionError::UnsupportedExtension.into());
+        }
+        conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
+
+        let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
+        let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
+        let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
 
         // Tell XWayland that we are the WM by acquiring the WM_S0 selection. No X11 clients are accepted before this.
         let win = conn.generate_id()?;
@@ -1089,7 +1104,6 @@ impl X11Wm {
         )?;
         debug!(window = win, "Created WM Window");
 
-        let conn = Arc::new(conn);
         let xsettings = XSettings::new(&conn, screen.root_depth, screen.root, &atoms)?;
         conn.flush()?;
 
@@ -1101,18 +1115,6 @@ impl X11Wm {
         // We need this for the commit hook.
         client_data.user_data().insert_if_missing(|| id);
 
-        let _xfixes_data = conn
-            .query_extension(x11rb::protocol::xfixes::X11_EXTENSION_NAME.as_bytes())?
-            .reply_unchecked()?
-            .ok_or(ConnectionError::UnsupportedExtension)?;
-        if !_xfixes_data.present {
-            return Err(ConnectionError::UnsupportedExtension.into());
-        }
-        conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
-
-        let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
-        let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
-        let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
         let wm_window = OwnedX11Window::new(win, &conn);
 
         let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
@@ -1421,14 +1423,27 @@ impl X11Wm {
             selection.mime_types = mime_types;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
-        } else if selection.owner == *selection.window {
+        } else if selection.owner != x11rb::NONE {
+            // An X11 client's too: it was replaced by nothing, as another client's would be.
             selection.mime_types = Vec::new();
             self.conn
-                .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+                .set_selection_owner(x11rb::NONE, selection.atom, x11rb::CURRENT_TIME)?;
         }
 
         self.conn.flush()?;
         Ok(())
+    }
+
+    /// Whether an X11 client owns `selection` now, going by X itself: the event that says so,
+    /// and then [`XwmHandler::new_selection`], may be on their way (a client that takes one as
+    /// Xwayland starts).
+    pub fn x11_client_owns_selection(&self, selection: SelectionTarget) -> Result<bool, ReplyError> {
+        let selection = match selection {
+            SelectionTarget::Clipboard => &self.clipboard,
+            SelectionTarget::Primary => &self.primary,
+        };
+        let owner = self.conn.get_selection_owner(selection.atom)?.reply()?.owner;
+        Ok(owner != x11rb::NONE && owner != *selection.window)
     }
 
     /// Request to transfer the active `selection` for the provided `mime_type` to the provided file descriptor.
