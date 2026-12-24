@@ -1498,16 +1498,35 @@ impl X11Wm {
         Ok(())
     }
 
-    /// Whether an X11 client owns `selection` now, going by X itself: the event that says so,
-    /// and then [`XwmHandler::new_selection`], may be on their way (a client that takes one as
-    /// Xwayland starts).
-    pub fn x11_client_owns_selection(&self, selection: SelectionTarget) -> Result<bool, ReplyError> {
-        let selection = match selection {
-            SelectionTarget::Clipboard => &self.clipboard,
-            SelectionTarget::Primary => &self.primary,
+    /// Offer a selection set before Xwayland started, as [`X11Wm::new_selection`] would, unless
+    /// an X11 client owns it already: one that takes it as Xwayland starts has the newer one, and
+    /// [`XwmHandler::new_selection`] is about to bring it.
+    ///
+    /// Returns whether it was offered.
+    pub fn offer_selection(
+        &mut self,
+        selection: SelectionTarget,
+        mime_types: Vec<String>,
+    ) -> Result<bool, ReplyOrIdError> {
+        let (window, atom) = match selection {
+            SelectionTarget::Clipboard => (*self.clipboard.window, self.clipboard.atom),
+            SelectionTarget::Primary => (*self.primary.window, self.primary.atom),
         };
-        let owner = self.conn.get_selection_owner(selection.atom)?.reply()?.owner;
-        Ok(owner != x11rb::NONE && owner != *selection.window)
+
+        // Grabbed, so no client takes it between asking who owns it and taking it.
+        let conn = self.conn.clone();
+        let _guard = scopeguard::guard((), |_| {
+            let _ = conn.ungrab_server();
+            let _ = conn.flush();
+        });
+        self.conn.grab_server()?;
+
+        let owner = self.conn.get_selection_owner(atom)?.reply()?.owner;
+        if owner != x11rb::NONE && owner != window {
+            return Ok(false);
+        }
+        self.new_selection(selection, Some(mime_types))?;
+        Ok(true)
     }
 
     /// Give X's input focus back to the window that had it from the compositor (its last
