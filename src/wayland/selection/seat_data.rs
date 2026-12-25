@@ -2,6 +2,8 @@ use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1
 use wayland_server::protocol::wl_data_device::WlDataDevice;
 use wayland_server::{Client, DisplayHandle, Resource};
 
+use crate::utils::{SERIAL_COUNTER, Serial};
+
 use super::device::SelectionDevice;
 use super::offer::{OfferReplySource, SelectionOffer};
 use super::{SelectionHandler, SelectionTarget};
@@ -13,8 +15,12 @@ pub(crate) struct SeatData<U: Clone + Sync + Send + 'static> {
     known_devices: Vec<SelectionDevice>,
     clipboard_selection: Option<OfferReplySource<U>>,
     clipboard_selection_focus: Option<Client>,
+    /// The client focused before, and the serial as it lost the focus, until the selection is set.
+    clipboard_selection_last_focus: Option<(Client, Serial)>,
     primary_selection: Option<OfferReplySource<U>>,
     primary_selection_focus: Option<Client>,
+    /// The client focused before, and the serial as it lost the focus, until the selection is set.
+    primary_selection_last_focus: Option<(Client, Serial)>,
 }
 
 impl<U: Clone + Send + Sync + 'static> SeatData<U> {
@@ -49,7 +55,9 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
         D: SelectionHandler<SelectionUserData = U> + 'static,
     {
         if self.clipboard_selection_focus != new_focus {
-            self.clipboard_selection_focus = new_focus;
+            if let Some(client) = std::mem::replace(&mut self.clipboard_selection_focus, new_focus) {
+                self.clipboard_selection_last_focus = Some((client, SERIAL_COUNTER.next_serial()));
+            }
             self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, false)
         }
     }
@@ -70,6 +78,7 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
             }
         }
         self.clipboard_selection = new_selection;
+        self.clipboard_selection_last_focus = None;
         self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, true)
     }
 
@@ -82,7 +91,9 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
         D: SelectionHandler<SelectionUserData = U> + 'static,
     {
         if self.primary_selection_focus != new_focus {
-            self.primary_selection_focus = new_focus;
+            if let Some(client) = std::mem::replace(&mut self.primary_selection_focus, new_focus) {
+                self.primary_selection_last_focus = Some((client, SERIAL_COUNTER.next_serial()));
+            }
             self.send_selection::<D>(dh, SelectionTarget::Primary, None, false)
         }
     }
@@ -100,7 +111,20 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
             }
         }
         self.primary_selection = new_selection;
+        self.primary_selection_last_focus = None;
         self.send_selection::<D>(dh, SelectionTarget::Primary, None, true)
+    }
+
+    /// Whether `client` was the last one focused before the current focus, got `serial` before
+    /// losing it, and no selection was set since.
+    pub fn was_focused_at(&self, ty: SelectionTarget, client: &Client, serial: Serial) -> bool {
+        let last_focus = match ty {
+            SelectionTarget::Primary => &self.primary_selection_last_focus,
+            SelectionTarget::Clipboard => &self.clipboard_selection_last_focus,
+        };
+        last_focus
+            .as_ref()
+            .is_some_and(|(last, lost_at)| last == client && serial <= *lost_at)
     }
 
     /// Get the current selection which will be used as a clipboard selection.
@@ -221,8 +245,10 @@ impl<U: Clone + Send + Sync + 'static> Default for SeatData<U> {
             known_devices: Vec::new(),
             clipboard_selection: None,
             clipboard_selection_focus: None,
+            clipboard_selection_last_focus: None,
             primary_selection: None,
             primary_selection_focus: None,
+            primary_selection_last_focus: None,
         }
     }
 }
