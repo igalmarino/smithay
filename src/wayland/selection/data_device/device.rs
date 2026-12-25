@@ -18,6 +18,7 @@ use crate::{
         selection::{
             SelectionTarget,
             device::SelectionDevice,
+            may_set_selection,
             offer::OfferReplySource,
             seat_data::SeatData,
             source::{SelectionSource, SelectionSourceProvider},
@@ -144,20 +145,29 @@ where
                 }
                 debug!(serial = ?serial, client = ?client, "denying drag from client without implicit grab");
             }
-            wl_data_device::Request::SetSelection { source, .. } => {
-                let seat_data = match seat.get_keyboard() {
-                    Some(keyboard) if keyboard.client_of_object_has_focus(&resource.id()) => seat
-                        .user_data()
-                        .get::<RefCell<SeatData<D::SelectionUserData>>>()
-                        .unwrap(),
-                    _ => {
-                        debug!(
-                            client = ?client,
-                            "denying setting selection by a non-focused client"
-                        );
-                        return;
+            wl_data_device::Request::SetSelection { source, serial } => {
+                if !may_set_selection(
+                    handler,
+                    &seat,
+                    SelectionTarget::Clipboard,
+                    client,
+                    resource,
+                    serial.into(),
+                ) {
+                    debug!(
+                        client = ?client,
+                        "denying setting selection by a non-focused client"
+                    );
+                    // The client would take itself for the selection's owner.
+                    if let Some(source) = source {
+                        source.cancelled();
                     }
-                };
+                    return;
+                }
+                let seat_data = seat
+                    .user_data()
+                    .get::<RefCell<SeatData<D::SelectionUserData>>>()
+                    .unwrap();
 
                 // NOTE: While protocol states that selection shouldn't be used more than once,
                 // no-one enforces it, thus we have clients around that do so and crashing them
@@ -177,7 +187,6 @@ where
                     seat.clone(),
                 );
 
-                // The client has kbd focus, it can set the selection
                 seat_data
                     .borrow_mut()
                     .set_clipboard_selection::<D>(dh, source.map(OfferReplySource::Client));
