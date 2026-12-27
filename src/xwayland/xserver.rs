@@ -245,6 +245,7 @@ impl XWayland {
         Self::spawn_on_display(
             dh,
             reservation,
+            Vec::new(),
             envs,
             extra_args,
             stdout,
@@ -262,6 +263,11 @@ impl XWayland {
     /// may use a reservation at a time. Stop watching its sockets before starting
     /// the server, and leave pending connections for Xwayland to accept.
     ///
+    /// Xwayland listens on `own_sockets` too, and nothing else does once this
+    /// returns: a connection made there is closed if the server dies, even before
+    /// accepting it, while one to the reservation waits for the next server. Use
+    /// them for the compositor's own X11 clients.
+    ///
     /// Other arguments and the return value match [`Self::spawn_with_inherited_env`].
     ///
     /// # Errors
@@ -270,6 +276,7 @@ impl XWayland {
     pub fn spawn_with_inherited_env_on_display<K, V, I, A, AI, F>(
         dh: &DisplayHandle,
         reservation: XWaylandDisplay,
+        own_sockets: Vec<OwnedFd>,
         envs: I,
         extra_args: AI,
         stdout: impl Into<std::process::Stdio>,
@@ -287,6 +294,7 @@ impl XWayland {
         Self::spawn_on_display(
             dh,
             reservation,
+            own_sockets,
             envs,
             extra_args,
             stdout,
@@ -300,6 +308,7 @@ impl XWayland {
     fn spawn_on_display<K, V, I, A, AI, F>(
         dh: &DisplayHandle,
         reservation: XWaylandDisplay,
+        own_sockets: Vec<OwnedFd>,
         envs: I,
         extra_args: AI,
         stdout: impl Into<std::process::Stdio>,
@@ -338,8 +347,13 @@ impl XWayland {
             .arg("-displayfd")
             .arg(displayfd_send.as_raw_fd().to_string());
 
-        for socket in listen_sockets {
-            command.arg("-listenfd").arg(socket.as_raw_fd().to_string());
+        let socket_fds: Vec<_> = listen_sockets
+            .iter()
+            .map(|socket| socket.as_raw_fd())
+            .chain(own_sockets.iter().map(|socket| socket.as_raw_fd()))
+            .collect();
+        for socket in &socket_fds {
+            command.arg("-listenfd").arg(socket.to_string());
         }
 
         for arg in extra_args {
@@ -363,7 +377,6 @@ impl XWayland {
             let wayland_socket_fd = wl_x11.as_raw_fd();
             let wm_socket_fd = x_wm_x11.as_raw_fd();
             let pipe_fd = displayfd_send.as_raw_fd();
-            let socket_fds: Vec<_> = listen_sockets.iter().map(|socket| socket.as_raw_fd()).collect();
 
             command.pre_exec(move || {
                 // unset the CLOEXEC flag from the sockets we need to pass
@@ -382,6 +395,8 @@ impl XWayland {
         info!("spawning XWayland instance");
 
         let child = command.spawn()?;
+        // The server's alone from here on.
+        drop(own_sockets);
 
         #[cfg(target_os = "linux")]
         let pidfd = rustix::process::pidfd_open(
