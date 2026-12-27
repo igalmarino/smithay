@@ -1,6 +1,9 @@
 use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
+    io::Write,
+    os::unix::{
+        fs::{FileExt, MetadataExt},
+        net::UnixStream,
+    },
 };
 
 use tracing::{debug, info, warn};
@@ -78,15 +81,27 @@ impl X11Lock {
             }
             Err(_) => {
                 debug!(display = number, "Failed to acquire lock");
-                // we could not open the file, now we try to read it
-                // and if it contains the pid of a process that no longer
-                // exist (so if a previous x server claimed it and did not
-                // exit gracefully and remove it), we claim it
-                // if we can't open it, give up
-                let mut file = ::std::fs::File::open(&filename).map_err(|_| ())?;
+                // the file exists: if it contains the pid of a process that no
+                // longer exists (a previous x server that did not exit
+                // gracefully), we claim it by writing our pid in it. Removing
+                // it to create it again could remove the lock another process
+                // claimed in between. If we can't open it, give up
+                let file = ::std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&filename)
+                    .map_err(|_| ())?;
+                // one claims it at a time, until the file is closed
+                rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                    .map_err(|_| ())?;
+                // still the lock, not one removed since we opened it
+                let opened = file.metadata().map_err(|_| ())?;
+                let current = ::std::fs::symlink_metadata(&filename).map_err(|_| ())?;
+                if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+                    return Err(());
+                }
                 let mut spid = [0u8; 11];
-                file.read_exact(&mut spid).map_err(|_| ())?;
-                ::std::mem::drop(file);
+                file.read_exact_at(&mut spid, 0).map_err(|_| ())?;
                 let pid = rustix::process::Pid::from_raw(
                     ::std::str::from_utf8(&spid)
                         .map_err(|_| ())?
@@ -96,18 +111,15 @@ impl X11Lock {
                 )
                 .ok_or(())?;
                 if let Err(Errno::SRCH) = rustix::process::test_kill_process(pid) {
-                    // no process whose pid equals the contents of the lockfile exists
-                    // remove the lockfile and try grabbing it again
-                    if let Ok(()) = ::std::fs::remove_file(filename) {
-                        debug!(
-                            display = number,
-                            "Lock was blocked by a defunct X11 server, trying again"
-                        );
-                        return X11Lock::grab(number);
-                    } else {
-                        // we could not remove the lockfile, abort
-                        return Err(());
-                    }
+                    debug!(display = number, "Claiming the lock of a defunct X11 server");
+                    let own = format!(
+                        "{:>10}\n",
+                        rustix::process::Pid::as_raw(Some(rustix::process::getpid()))
+                    );
+                    return match file.write_all_at(own.as_bytes(), 0) {
+                        Ok(()) => Ok(X11Lock { display: number }),
+                        Err(_) => Err(()),
+                    };
                 }
                 // if we reach here, this lockfile exists and is probably in use, give up
                 Err(())
