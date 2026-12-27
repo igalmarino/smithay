@@ -3090,7 +3090,7 @@ where
                     .output;
                 if current_primary != xwm.randr_primary {
                     xwm.randr_primary = current_primary;
-                    let primary_name = xwm.get_randr_primary_output().unwrap();
+                    let primary_name = xwm.get_randr_primary_output()?;
                     drop(_guard);
 
                     state.randr_primary_output_change(xwm_id, primary_name);
