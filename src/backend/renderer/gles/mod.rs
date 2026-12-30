@@ -1065,7 +1065,8 @@ impl ImportMemWl for GlesRenderer {
                     }
                 }
                 let pixels = ptr.offset(offset as isize);
-                let regions: Vec<_> = if upload_full || damage.is_empty() {
+                let bytes_of = |r: &Rectangle<i32, BufferCoord>| r.size.w as usize * r.size.h as usize * pixelsize;
+                let mut regions: Vec<_> = if upload_full || damage.is_empty() {
                     vec![buffer_rect]
                 } else {
                     damage
@@ -1073,10 +1074,13 @@ impl ImportMemWl for GlesRenderer {
                         .filter_map(|r| r.intersection(buffer_rect))
                         .collect()
                 };
-                let bytes: usize = regions
-                    .iter()
-                    .map(|r| r.size.w as usize * r.size.h as usize * pixelsize)
-                    .sum();
+                let mut bytes: usize = regions.iter().map(bytes_of).sum();
+                // Rectangles that overlap can add up to more than the buffer:
+                // then all of it, once.
+                if bytes > bytes_of(&buffer_rect) {
+                    regions = vec![buffer_rect];
+                    bytes = bytes_of(&buffer_rect);
+                }
                 // Large uploads through the renderer's own pixel unpack
                 // buffers (`shm_upload.rs`), the rest straight, in strips.
                 let takes = self.gl_version.major >= 3 && self.shm_uploads.takes(bytes);
