@@ -29,6 +29,8 @@ pub mod profiler;
 mod shaders;
 #[cfg(feature = "wayland_frontend")]
 mod shm_upload;
+#[cfg(feature = "wayland_frontend")]
+mod shm_linear;
 mod texture;
 mod uniform;
 mod version;
@@ -412,6 +414,8 @@ pub struct GlesRenderer {
     vbos: [ffi::types::GLuint; 2],
     #[cfg(feature = "wayland_frontend")]
     shm_uploads: shm_upload::ShmUploads,
+    #[cfg(feature = "wayland_frontend")]
+    shm_linear: Option<crate::backend::allocator::gbm::GbmAllocator<std::os::fd::OwnedFd>>,
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
     opaque_damage: Vec<Rectangle<i32, Physical>>,
@@ -754,6 +758,8 @@ impl GlesRenderer {
             dmabuf_cache: std::collections::HashMap::new(),
             #[cfg(feature = "wayland_frontend")]
             shm_uploads: Default::default(),
+            #[cfg(feature = "wayland_frontend")]
+            shm_linear: None,
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
@@ -994,6 +1000,62 @@ impl ImportMemWl for GlesRenderer {
                 self.egl.make_current()?;
             }
 
+            // PROTOTYPE (`shm_linear.rs`).
+            let whole = Rectangle::from_size(Size::<i32, BufferCoord>::from((width, height)));
+            let parts: Vec<_> = if damage.is_empty() {
+                vec![whole]
+            } else {
+                damage.iter().filter_map(|r| r.intersection(whole)).collect()
+            };
+            let proto_bytes: usize = parts
+                .iter()
+                .map(|r| r.size.w as usize * r.size.h as usize * pixelsize)
+                .sum();
+            let measured = shm_linear::measuring() && (width * height * 4) as usize >= shm_linear::MIN_BYTES;
+            if measured {
+                unsafe { self.gl.Finish() };
+            }
+            let proto_started = std::time::Instant::now();
+            let measure = |gl: &ffi::Gles2, path: &str| {
+                if measured {
+                    let cpu = proto_started.elapsed();
+                    unsafe { gl.Finish() };
+                    let gpu = proto_started.elapsed() - cpu;
+                    debug!(
+                        path,
+                        width,
+                        height,
+                        bytes = proto_bytes,
+                        cpu_ms = cpu.as_secs_f64() * 1000.0,
+                        gpu_ms = gpu.as_secs_f64() * 1000.0,
+                        "measured shm copy"
+                    );
+                }
+            };
+            if let Some(states) = surface.filter(|_| shm_linear::wanted() && pixelsize == 4) {
+                let ring = states
+                    .data_map
+                    .get_or_insert_threadsafe(|| Mutex::new(shm_linear::Ring::default()));
+                let mut ring = ring.lock().unwrap();
+                let size = Size::from((width, height));
+                if proto_bytes >= shm_linear::MIN_BYTES || ring.active(size, fourcc) {
+                    let texture = unsafe {
+                        self.upload_linear(
+                            &mut ring,
+                            &parts,
+                            ptr.offset(offset as isize),
+                            stride as usize,
+                            size,
+                            fourcc,
+                        )
+                    };
+                    if let Some(texture) = texture {
+                        measure(&self.gl, "linear");
+                        return Ok(texture);
+                    }
+                }
+            }
+
             let id = self.context_id();
             let texture = GlesTexture(
                 surface_lock
@@ -1120,6 +1182,7 @@ impl ImportMemWl for GlesRenderer {
                 }
             }
             std::mem::drop(sync_lock);
+            measure(&self.gl, "pbo");
 
             Ok(texture)
         })

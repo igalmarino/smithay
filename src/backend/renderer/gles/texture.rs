@@ -89,6 +89,16 @@ impl TextureSync {
         }
     }
 
+    /// Whether the GPU is done reading the texture (PROTOTYPE).
+    pub(super) fn read_done(&self, gl: &Gles2) -> bool {
+        self.read_sync.lock().unwrap().is_none_or(|sync| unsafe {
+            matches!(
+                gl.ClientWaitSync(sync, 0, 0),
+                ffi::ALREADY_SIGNALED | ffi::CONDITION_SATISFIED
+            )
+        })
+    }
+
     pub(super) fn update_read(&self, gl: &Gles2) {
         let mut read_sync = self.read_sync.lock().unwrap();
         if let Some(old) = read_sync.take() {
